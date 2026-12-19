@@ -45,12 +45,6 @@ void FramePacer::Reset() noexcept {
     emaPreSleepUs_ = 0.0;
     lastPreSleepUs_ = 0.0;
     lastSleepWasLimiter_ = false;
-    flushFloorUs_ = 0.0;
-    floorHoldSec_ = 0.0;
-    stuckFlushSec_ = 0.0;
-    probePending_ = false;
-    probePreSleepUs_ = 0.0;
-    probeFlushUs_ = 0.0;
     limiterInitialized_ = false;
     nextDeadlineTicks_ = 0.0;
     lastPresentQpc_ = 0;
@@ -116,7 +110,6 @@ void FramePacer::WaitUntilQpc(LONGLONG targetQpc, LONGLONG nowQpc, bool highPrec
 
 double FramePacer::PaceAfterPresent(
     double preWaitUs,
-    double flushUs,
     bool syncTimedOut,
     bool lowLatencyPacing,
     double targetFps) noexcept {
@@ -137,10 +130,6 @@ double FramePacer::PaceAfterPresent(
         emaPreSleepUs_ = 0.0;
         lastPreSleepUs_ = 0.0;
         lastSleepWasLimiter_ = false;
-        flushFloorUs_ = 0.0;
-        floorHoldSec_ = 0.0;
-        stuckFlushSec_ = 0.0;
-        probePending_ = false;
         limiterInitialized_ = false;
         lastPresentQpc_ = 0;
     } else if (lastPresentQpc_ > 0 && nowQpc > lastPresentQpc_) {
@@ -151,78 +140,29 @@ double FramePacer::PaceAfterPresent(
     if (lowLatencyPacing) {
         if (syncTimedOut) {
             emaPreSleepUs_ = 0.0;
-            stuckFlushSec_ = 0.0;
-            probePending_ = false;
         } else {
-            if (flushUs < flushFloorUs_) {
-                flushFloorUs_ = flushUs;
-                floorHoldSec_ = 0.0;
-            } else if (floorHoldSec_ > 0.0) {
-                floorHoldSec_ = (std::max)(0.0, floorHoldSec_ - dtSec);
-            } else if (dtSec > 0.0) {
-                const double floorTau = (!lastSleepWasLimiter_ && lastPreSleepUs_ >= 600.0) ? 3.0 : 15.0;
-                flushFloorUs_ *= std::exp(-dtSec / floorTau);
-            }
-
-            if (probePending_) {
-                probePending_ = false;
-                stuckFlushSec_ = 0.0;
-                const double deltaSleep = probePreSleepUs_ - lastPreSleepUs_;
-                const double deltaFlush = flushUs - probeFlushUs_;
-                if (deltaSleep >= 300.0) {
-                    if (deltaFlush < 0.45 * deltaSleep) {
-                        const double observedFloor = (std::min)(probeFlushUs_, flushUs);
-                        const double hysteresis = (std::max)(200.0, observedFloor * 0.05);
-                        flushFloorUs_ = (std::max)(flushFloorUs_, observedFloor + hysteresis);
-                        floorHoldSec_ = 5.0;
-                        emaPreSleepUs_ = 0.0;
-                    } else {
-                        floorHoldSec_ = 0.0;
-                        flushFloorUs_ *= 0.85;
-                    }
-                }
-            }
-
-            const double effectiveWaitUs = preWaitUs + (std::max)(0.0, flushUs - flushFloorUs_);
-            if ((lastSleepWasLimiter_ && effectiveWaitUs < 1000.0) || effectiveWaitUs < 150.0) {
+            if ((lastSleepWasLimiter_ && preWaitUs < 1000.0) || preWaitUs < 150.0) {
                 if (dtSec > 0.0) {
                     emaPreSleepUs_ = (std::max)(0.0, emaPreSleepUs_ * std::exp(-dtSec / 0.025) - 20000.0 * dtSec);
                 }
-                stuckFlushSec_ = 0.0;
             } else {
                 const double desiredUs = lastSleepWasLimiter_
-                                             ? std::clamp(effectiveWaitUs - 500.0, 0.0, 25000.0)
-                                             : std::clamp(lastPreSleepUs_ + effectiveWaitUs - 500.0, 0.0, 25000.0);
+                                             ? std::clamp(preWaitUs - 500.0, 0.0, 25000.0)
+                                             : std::clamp(lastPreSleepUs_ + preWaitUs - 500.0, 0.0, 25000.0);
                 if (dtSec > 0.0) {
                     const double tau = (desiredUs < emaPreSleepUs_) ? 0.025 : 0.080;
                     const double alpha = 1.0 - std::exp(-dtSec / tau);
                     emaPreSleepUs_ += alpha * (desiredUs - emaPreSleepUs_);
                 }
-                if (!lastSleepWasLimiter_ && lastPreSleepUs_ >= 600.0 && (flushUs - flushFloorUs_) >= 1100.0) {
-                    stuckFlushSec_ += dtSec;
-                } else {
-                    stuckFlushSec_ = 0.0;
-                }
             }
         }
     } else {
         emaPreSleepUs_ = 0.0;
-        stuckFlushSec_ = 0.0;
-        probePending_ = false;
     }
 
     const double minPacingSleepUs = highResTimer_ ? 600.0 : 2000.0;
     LONGLONG pacingWakeQpc = nowQpc;
-    if (lowLatencyPacing && stuckFlushSec_ >= 0.20 && emaPreSleepUs_ >= 1000.0) {
-        probePending_ = true;
-        probePreSleepUs_ = lastPreSleepUs_;
-        probeFlushUs_ = flushUs;
-        stuckFlushSec_ = 0.0;
-        const double probeSleepUs = 0.5 * emaPreSleepUs_;
-        if (probeSleepUs >= minPacingSleepUs) {
-            pacingWakeQpc = nowQpc + static_cast<LONGLONG>((probeSleepUs * freqD) / 1000000.0);
-        }
-    } else if (lowLatencyPacing && emaPreSleepUs_ >= minPacingSleepUs) {
+    if (lowLatencyPacing && emaPreSleepUs_ >= minPacingSleepUs) {
         pacingWakeQpc = nowQpc + static_cast<LONGLONG>((emaPreSleepUs_ * freqD) / 1000000.0);
     }
 

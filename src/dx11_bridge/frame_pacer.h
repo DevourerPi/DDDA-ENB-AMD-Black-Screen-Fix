@@ -21,7 +21,6 @@ public:
     // Returns actual pre-input sleep duration in microseconds.
     double PaceAfterPresent(
         double preWaitUs,
-        double flushUs,
         bool syncTimedOut,
         bool lowLatencyPacing,
         double targetFps) noexcept;
@@ -36,12 +35,6 @@ private:
     double emaPreSleepUs_ = 0.0;
     double lastPreSleepUs_ = 0.0;
     bool lastSleepWasLimiter_ = false;
-    double flushFloorUs_ = 0.0;
-    double floorHoldSec_ = 0.0;
-    double stuckFlushSec_ = 0.0;
-    bool probePending_ = false;
-    double probePreSleepUs_ = 0.0;
-    double probeFlushUs_ = 0.0;
 
     bool limiterInitialized_ = false;
     double nextDeadlineTicks_ = 0.0;

@@ -350,7 +350,7 @@ HRESULT WrappedDevice9::PresentBridged(const RECT* pSourceRect, const RECT* pDes
     const double toUs = (qpcFreq_.QuadPart > 0) ? (1000000.0 / static_cast<double>(qpcFreq_.QuadPart)) : 0.0;
     const double preWaitUs = measureWait ? (static_cast<double>(w1.QuadPart - w0.QuadPart) * toUs) : 0.0;
 
-    const bool measureFlush = (collectTelemetry || measureWait) && (qpcFreq_.QuadPart > 0);
+    const bool measureFlush = collectTelemetry;
     LARGE_INTEGER t0{}, t1{}, t2{};
     if (collectTelemetry) QueryPerformanceCounter(&t0);
     HRESULT hr = real_->StretchRect(realBackBuffer9_.Get(), stretchSrcRect, sharedSurf9_[slot].Get(), nullptr, filter);
@@ -392,7 +392,6 @@ HRESULT WrappedDevice9::PresentBridged(const RECT* pSourceRect, const RECT* pDes
         } else {
             preSleepUs = framePacer_.PaceAfterPresent(
                 preWaitUs,
-                flushUs,
                 waitTimedOut,
                 isPipelined && cfg.LowLatencyPacing,
                 effectiveTargetFps_);
