@@ -37,10 +37,30 @@ if errorlevel 1 exit /b %errorlevel%
 
 :compile
 if not exist "%~dp0build\obj" mkdir "%~dp0build\obj"
-cl /nologo /MT /O2 /GL /W3 /EHsc /LD ^
+rc /nologo /fo "%~dp0build\obj\version.res" "%~dp0src\version.rc"
+if errorlevel 1 exit /b %errorlevel%
+
+cl /nologo /std:c++20 /MT /O2 /GL /W4 /EHsc /permissive- /utf-8 /LD ^
+    /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+    /I"%~dp0include" /I"%~dp0src" ^
     "%~dp0src\enb_amd_fix.cpp" ^
-    "%~dp0src\enb_amd_fix.def" ^
+    "%~dp0src\config\config.cpp" ^
+    "%~dp0src\config\logger.cpp" ^
+    "%~dp0src\window\dummy_window.cpp" ^
+    "%~dp0src\window\window_mode.cpp" ^
+    "%~dp0src\dx11_bridge\frame_pacer.cpp" ^
+    "%~dp0src\dx11_bridge\gpu_sync.cpp" ^
+    "%~dp0src\dx11_bridge\dx11_presenter.cpp" ^
+    "%~dp0src\d3d9_wrapper\wrapped_d3d9.cpp" ^
+    "%~dp0src\d3d9_wrapper\wrapped_device.cpp" ^
+    "%~dp0src\d3d9_wrapper\wrapped_swapchain.cpp" ^
+    "%~dp0src\d3d9_wrapper\managed_pool.cpp" ^
+    "%~dp0build\obj\version.res" ^
     /Fe:"%~dp0build\enb_amd_fix.dll" ^
-    /Fo:"%~dp0build\obj\enb_amd_fix.obj" ^
-    /link /LTCG /IMPLIB:"%~dp0build\obj\enb_amd_fix.lib"
+    /Fo:"%~dp0build\obj/" ^
+    /link /LTCG /DEF:"%~dp0src\enb_amd_fix.def" /IMPLIB:"%~dp0build\obj\enb_amd_fix.lib" ^
+    d3d11.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib
+if errorlevel 1 exit /b %errorlevel%
+
+copy /Y "%~dp0enb_amd_fix.ini" "%~dp0build\enb_amd_fix.ini" >nul
 exit /b %errorlevel%

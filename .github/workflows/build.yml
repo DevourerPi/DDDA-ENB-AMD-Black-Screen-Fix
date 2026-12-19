@@ -27,23 +27,29 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path build/pkg | Out-Null
           Copy-Item build/enb_amd_fix.dll build/pkg/enb_amd_fix.dll
+          Copy-Item enb_amd_fix.ini build/pkg/enb_amd_fix.ini
           Copy-Item LICENSE build/pkg/LICENSE.txt
           @"
-          DDDA ENB AMD Black Screen Fix (enb_amd_fix.dll)
-          ==============================================
+          DDDA ENB AMD Black Screen Fix + D3D9PresentBridge (enb_amd_fix.dll)
+          ===================================================================
 
           Quick Install:
           1. Install ENBSeries for Dragon's Dogma: Dark Arisen (WrapperVersion) from enbdev.com.
              (This package does NOT include any ENB files.)
-          2. Copy enb_amd_fix.dll into your game root folder (next to DDDA.exe).
+          2. Copy enb_amd_fix.dll (and optionally enb_amd_fix.ini) into your game root folder (next to DDDA.exe).
           3. Open enblocal.ini and set the [PROXY] section to:
              [PROXY]
              EnableProxyLibrary=true
              InitProxyFunctions=true
              ProxyLibrary=enb_amd_fix.dll
 
+          AFMF 2.1 Note:
+          - Add DDDA.exe in AMD Software: Adrenalin Edition -> Gaming -> Games and enable AFMF 2.1.
+          - To disable the DX11 Flip-Model bridge and use pure native DX9 mode (AMD fix only),
+            set EnableBridge = false in enb_amd_fix.ini.
+
           Uninstall:
-          - Set EnableProxyLibrary=false and ProxyLibrary= in enblocal.ini, and delete enb_amd_fix.dll.
+          - Set EnableProxyLibrary=false and ProxyLibrary= in enblocal.ini, and delete enb_amd_fix.dll / enb_amd_fix.ini.
           "@ | Set-Content -Encoding UTF8 build/pkg/README.txt
           Compress-Archive -Path build/pkg/* -DestinationPath build/DDDA_ENB_AMD_Fix.zip -Force
           Get-FileHash build/enb_amd_fix.dll, build/DDDA_ENB_AMD_Fix.zip -Algorithm SHA256 | Format-Table -AutoSize
@@ -54,4 +60,5 @@ jobs:
           name: DDDA_ENB_AMD_Fix
           path: |
             build/enb_amd_fix.dll
+            build/enb_amd_fix.ini
             build/DDDA_ENB_AMD_Fix.zip
