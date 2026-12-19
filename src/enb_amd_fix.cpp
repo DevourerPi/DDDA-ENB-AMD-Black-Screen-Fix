@@ -1,16 +1,15 @@
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <initguid.h>
+#include "bridge/amd_fix.h"
+#include "bridge/common.h"
+#include "bridge/config.h"
+#include "bridge/logger.h"
+#include "d3d9_wrapper/wrapped_d3d9.h"
+
 #include <d3d9.h>
-#include <cstdio>
-#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace {
-
-static INIT_ONCE g_d3d9InitOnce = INIT_ONCE_STATIC_INIT;
-static HMODULE g_selfModule = nullptr;
-static HMODULE g_realD3D9 = nullptr;
 
 using PFN_Direct3DCreate9 = IDirect3D9* (WINAPI*)(UINT);
 using PFN_Direct3DCreate9Ex = HRESULT (WINAPI*)(UINT, IDirect3D9Ex**);
@@ -23,139 +22,176 @@ using PFN_D3DPERF_SetOptions = void (WINAPI*)(DWORD);
 using PFN_D3DPERF_SetRegion = void (WINAPI*)(D3DCOLOR, LPCWSTR);
 using PFN_DebugSetLevel = void (WINAPI*)(void);
 using PFN_DebugSetMute = void (WINAPI*)(void);
+using PFN_Direct3DShaderValidatorCreate9 = void* (WINAPI*)(void);
+using PFN_PSGPError = void (WINAPI*)(void*, UINT, UINT);
+using PFN_PSGPSampleTexture = void (WINAPI*)(void*, UINT, float (*)[4], UINT, float (*)[4]);
 
-static PFN_Direct3DCreate9 pfnDirect3DCreate9 = nullptr;
-static PFN_Direct3DCreate9Ex pfnDirect3DCreate9Ex = nullptr;
-static PFN_D3DPERF_BeginEvent pfnD3DPERF_BeginEvent = nullptr;
-static PFN_D3DPERF_EndEvent pfnD3DPERF_EndEvent = nullptr;
-static PFN_D3DPERF_GetStatus pfnD3DPERF_GetStatus = nullptr;
-static PFN_D3DPERF_QueryRepeatFrame pfnD3DPERF_QueryRepeatFrame = nullptr;
-static PFN_D3DPERF_SetMarker pfnD3DPERF_SetMarker = nullptr;
-static PFN_D3DPERF_SetOptions pfnD3DPERF_SetOptions = nullptr;
-static PFN_D3DPERF_SetRegion pfnD3DPERF_SetRegion = nullptr;
-static PFN_DebugSetLevel pfnDebugSetLevel = nullptr;
-static PFN_DebugSetMute pfnDebugSetMute = nullptr;
+struct RealD3D9Exports {
+    HMODULE module = nullptr;
+    bool usingNextProxy = false;
+    PFN_Direct3DCreate9 Direct3DCreate9 = nullptr;
+    PFN_Direct3DCreate9Ex Direct3DCreate9Ex = nullptr;
+    PFN_D3DPERF_BeginEvent D3DPERF_BeginEvent = nullptr;
+    PFN_D3DPERF_EndEvent D3DPERF_EndEvent = nullptr;
+    PFN_D3DPERF_GetStatus D3DPERF_GetStatus = nullptr;
+    PFN_D3DPERF_QueryRepeatFrame D3DPERF_QueryRepeatFrame = nullptr;
+    PFN_D3DPERF_SetMarker D3DPERF_SetMarker = nullptr;
+    PFN_D3DPERF_SetOptions D3DPERF_SetOptions = nullptr;
+    PFN_D3DPERF_SetRegion D3DPERF_SetRegion = nullptr;
+    PFN_DebugSetLevel DebugSetLevel = nullptr;
+    PFN_DebugSetMute DebugSetMute = nullptr;
+    PFN_Direct3DShaderValidatorCreate9 Direct3DShaderValidatorCreate9 = nullptr;
+    PFN_PSGPError PSGPError = nullptr;
+    PFN_PSGPSampleTexture PSGPSampleTexture = nullptr;
+};
 
-static HMODULE TryLoadChainProxy() {
-    if (!g_selfModule) return nullptr;
+RealD3D9Exports g_real;
+std::once_flag g_loadOnce;
 
-    char modDir[MAX_PATH] = {};
-    DWORD dirLen = GetModuleFileNameA(g_selfModule, modDir, MAX_PATH);
-    if (dirLen == 0 || dirLen >= MAX_PATH) return nullptr;
+template <typename Fn>
+Fn ResolveExport(HMODULE mod, const char* name) {
+    return reinterpret_cast<Fn>(GetProcAddress(mod, name));
+}
 
-    char* slash = std::strrchr(modDir, '\\');
-    char* fslash = std::strrchr(modDir, '/');
-    char* sep = (slash && fslash) ? (slash > fslash ? slash : fslash) : (slash ? slash : fslash);
-    if (!sep) return nullptr;
-    *(sep + 1) = '\0';
-
-    char iniPath[MAX_PATH] = {};
-    _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%senb_amd_fix.ini", modDir);
-    if (GetFileAttributesA(iniPath) == INVALID_FILE_ATTRIBUTES) return nullptr;
-
-    char rawVal[MAX_PATH] = {};
-    GetPrivateProfileStringA("Proxy", "NextProxy", "", rawVal, MAX_PATH, iniPath);
-
-    // Trim whitespace and optional surrounding quotes.
-    char* p = rawVal;
-    while (*p == ' ' || *p == '\t' || *p == '"') ++p;
-    size_t len = std::strlen(p);
-    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '"')) {
-        p[--len] = '\0';
-    }
-    if (len == 0) return nullptr;
-
-    char targetPath[MAX_PATH] = {};
-    bool isAbsolute = (len >= 2 && p[1] == ':') || p[0] == '\\' || p[0] == '/';
-    if (isAbsolute) {
-        _snprintf_s(targetPath, sizeof(targetPath), _TRUNCATE, "%s", p);
-    } else {
-        _snprintf_s(targetPath, sizeof(targetPath), _TRUNCATE, "%s%s", modDir, p);
+HMODULE TryLoadNextProxy(const std::wstring& nextProxy, std::wstring& outLoadedPath) {
+    if (nextProxy.empty()) {
+        return nullptr;
     }
 
-    HMODULE loaded = LoadLibraryA(targetPath);
-    if (!loaded) return nullptr;
+    const bool isAbsolute =
+        (nextProxy.size() >= 2 && nextProxy[1] == L':') ||
+        nextProxy[0] == L'\\' ||
+        nextProxy[0] == L'/';
+    std::wstring targetPath = isAbsolute
+                                  ? nextProxy
+                                  : (bridge::GetProxyDirectory() + L"\\" + nextProxy);
 
-    // Prevent self-recursion if NextProxy points back to enb_amd_fix.dll.
-    if (loaded == g_selfModule || !GetProcAddress(loaded, "Direct3DCreate9")) {
+    HMODULE loaded = LoadLibraryW(targetPath.c_str());
+    if (!loaded) {
+        bridge::Logger::Error("Failed to load NextProxy (%ls), err=%lu; falling back to system d3d9.dll",
+                              targetPath.c_str(),
+                              static_cast<unsigned long>(GetLastError()));
+        return nullptr;
+    }
+
+    if (loaded == bridge::GetProxyModule() || !GetProcAddress(loaded, "Direct3DCreate9")) {
+        bridge::Logger::Error("Invalid NextProxy (%ls): self-reference or missing Direct3DCreate9; falling back to system d3d9.dll",
+                              targetPath.c_str());
         FreeLibrary(loaded);
         return nullptr;
     }
+
+    outLoadedPath = std::move(targetPath);
     return loaded;
 }
 
-static BOOL CALLBACK InitRealD3D9Once(PINIT_ONCE, PVOID, PVOID*) {
-    g_realD3D9 = TryLoadChainProxy();
-    if (!g_realD3D9) {
-        char sysDir[MAX_PATH] = {};
-        UINT len = GetSystemDirectoryA(sysDir, MAX_PATH);
-        if (len == 0 || len >= MAX_PATH - 16) return FALSE;
+void EnsureRealD3D9Loaded() {
+    std::call_once(g_loadOnce, []() {
+        const auto& cfg = bridge::GetConfig();
+        std::wstring loadedPath;
 
-        char path[MAX_PATH] = {};
-        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\d3d9.dll", sysDir);
-        g_realD3D9 = LoadLibraryA(path);
-    }
-    if (!g_realD3D9) return FALSE;
+        if (!cfg.NextProxy.empty()) {
+            g_real.module = TryLoadNextProxy(cfg.NextProxy, loadedPath);
+            g_real.usingNextProxy = (g_real.module != nullptr);
+        }
 
-    pfnDirect3DCreate9 = reinterpret_cast<PFN_Direct3DCreate9>(GetProcAddress(g_realD3D9, "Direct3DCreate9"));
-    pfnDirect3DCreate9Ex = reinterpret_cast<PFN_Direct3DCreate9Ex>(GetProcAddress(g_realD3D9, "Direct3DCreate9Ex"));
-    pfnD3DPERF_BeginEvent = reinterpret_cast<PFN_D3DPERF_BeginEvent>(GetProcAddress(g_realD3D9, "D3DPERF_BeginEvent"));
-    pfnD3DPERF_EndEvent = reinterpret_cast<PFN_D3DPERF_EndEvent>(GetProcAddress(g_realD3D9, "D3DPERF_EndEvent"));
-    pfnD3DPERF_GetStatus = reinterpret_cast<PFN_D3DPERF_GetStatus>(GetProcAddress(g_realD3D9, "D3DPERF_GetStatus"));
-    pfnD3DPERF_QueryRepeatFrame = reinterpret_cast<PFN_D3DPERF_QueryRepeatFrame>(GetProcAddress(g_realD3D9, "D3DPERF_QueryRepeatFrame"));
-    pfnD3DPERF_SetMarker = reinterpret_cast<PFN_D3DPERF_SetMarker>(GetProcAddress(g_realD3D9, "D3DPERF_SetMarker"));
-    pfnD3DPERF_SetOptions = reinterpret_cast<PFN_D3DPERF_SetOptions>(GetProcAddress(g_realD3D9, "D3DPERF_SetOptions"));
-    pfnD3DPERF_SetRegion = reinterpret_cast<PFN_D3DPERF_SetRegion>(GetProcAddress(g_realD3D9, "D3DPERF_SetRegion"));
-    pfnDebugSetLevel = reinterpret_cast<PFN_DebugSetLevel>(GetProcAddress(g_realD3D9, "DebugSetLevel"));
-    pfnDebugSetMute = reinterpret_cast<PFN_DebugSetMute>(GetProcAddress(g_realD3D9, "DebugSetMute"));
-    return TRUE;
+        if (!g_real.module) {
+            std::vector<wchar_t> sysDir(MAX_PATH);
+            UINT len = GetSystemDirectoryW(sysDir.data(), static_cast<UINT>(sysDir.size()));
+            if (len >= sysDir.size()) {
+                sysDir.resize(len + 1);
+                len = GetSystemDirectoryW(sysDir.data(), static_cast<UINT>(sysDir.size()));
+            }
+
+            if (len == 0) {
+                bridge::Logger::Error("GetSystemDirectoryW failed (err=%lu)",
+                                      static_cast<unsigned long>(GetLastError()));
+                return;
+            }
+
+            loadedPath.assign(sysDir.data(), len);
+            loadedPath += L"\\d3d9.dll";
+            g_real.module = LoadLibraryW(loadedPath.c_str());
+            if (!g_real.module) {
+                bridge::Logger::Error("LoadLibraryW(%ls) failed (err=%lu)",
+                                      loadedPath.c_str(),
+                                      static_cast<unsigned long>(GetLastError()));
+                return;
+            }
+        }
+
+        g_real.Direct3DCreate9 = ResolveExport<PFN_Direct3DCreate9>(g_real.module, "Direct3DCreate9");
+        g_real.Direct3DCreate9Ex = ResolveExport<PFN_Direct3DCreate9Ex>(g_real.module, "Direct3DCreate9Ex");
+        g_real.D3DPERF_BeginEvent = ResolveExport<PFN_D3DPERF_BeginEvent>(g_real.module, "D3DPERF_BeginEvent");
+        g_real.D3DPERF_EndEvent = ResolveExport<PFN_D3DPERF_EndEvent>(g_real.module, "D3DPERF_EndEvent");
+        g_real.D3DPERF_GetStatus = ResolveExport<PFN_D3DPERF_GetStatus>(g_real.module, "D3DPERF_GetStatus");
+        g_real.D3DPERF_QueryRepeatFrame = ResolveExport<PFN_D3DPERF_QueryRepeatFrame>(g_real.module, "D3DPERF_QueryRepeatFrame");
+        g_real.D3DPERF_SetMarker = ResolveExport<PFN_D3DPERF_SetMarker>(g_real.module, "D3DPERF_SetMarker");
+        g_real.D3DPERF_SetOptions = ResolveExport<PFN_D3DPERF_SetOptions>(g_real.module, "D3DPERF_SetOptions");
+        g_real.D3DPERF_SetRegion = ResolveExport<PFN_D3DPERF_SetRegion>(g_real.module, "D3DPERF_SetRegion");
+        g_real.DebugSetLevel = ResolveExport<PFN_DebugSetLevel>(g_real.module, "DebugSetLevel");
+        g_real.DebugSetMute = ResolveExport<PFN_DebugSetMute>(g_real.module, "DebugSetMute");
+        g_real.Direct3DShaderValidatorCreate9 = ResolveExport<PFN_Direct3DShaderValidatorCreate9>(g_real.module, "Direct3DShaderValidatorCreate9");
+        g_real.PSGPError = ResolveExport<PFN_PSGPError>(g_real.module, "PSGPError");
+        g_real.PSGPSampleTexture = ResolveExport<PFN_PSGPSampleTexture>(g_real.module, "PSGPSampleTexture");
+
+#if defined(_WIN64)
+        constexpr const char* kArch = "x64";
+#else
+        constexpr const char* kArch = "Win32(x86)";
+#endif
+        bridge::Logger::Info("enb_amd_fix + D3D9PresentBridge initialized (%s)", kArch);
+        bridge::Logger::Info("Loaded downstream %s: %ls",
+                             g_real.usingNextProxy ? "NextProxy" : "system d3d9.dll",
+                             loadedPath.c_str());
+        if (cfg.TargetFpsAuto) {
+            bridge::Logger::Info(
+                "Config loaded (fromIni=%s[%ls], EnableBridge=%s, FilterInvalidRenderStates=%s, LogLevel=%d, ForceBorderless=%s, BufferCount=%u, MaxFrameLatency=%u, AllowTearing=%s, ForceVsyncOff=%s, ForceMultithreadedDevice=%s, MaxWaitUs=%u, LowLatencyPacing=%s, TargetFps=Auto)",
+                cfg.LoadedFromFile ? "true" : "false",
+                cfg.LoadedFromFile ? cfg.LoadedConfigName.c_str() : L"defaults",
+                cfg.EnableBridge ? "true" : "false",
+                cfg.FilterInvalidRenderStates ? "true" : "false",
+                cfg.LogLevel,
+                cfg.ForceBorderlessFullscreen ? "true" : "false",
+                cfg.BufferCount,
+                cfg.MaxFrameLatency,
+                cfg.AllowTearing ? "true" : "false",
+                cfg.ForceVsyncOff ? "true" : "false",
+                cfg.ForceMultithreadedDevice ? "true" : "false",
+                cfg.MaxWaitMicroseconds,
+                cfg.LowLatencyPacing ? "true" : "false");
+        } else {
+            bridge::Logger::Info(
+                "Config loaded (fromIni=%s[%ls], EnableBridge=%s, FilterInvalidRenderStates=%s, LogLevel=%d, ForceBorderless=%s, BufferCount=%u, MaxFrameLatency=%u, AllowTearing=%s, ForceVsyncOff=%s, ForceMultithreadedDevice=%s, MaxWaitUs=%u, LowLatencyPacing=%s, TargetFps=%.2f)",
+                cfg.LoadedFromFile ? "true" : "false",
+                cfg.LoadedFromFile ? cfg.LoadedConfigName.c_str() : L"defaults",
+                cfg.EnableBridge ? "true" : "false",
+                cfg.FilterInvalidRenderStates ? "true" : "false",
+                cfg.LogLevel,
+                cfg.ForceBorderlessFullscreen ? "true" : "false",
+                cfg.BufferCount,
+                cfg.MaxFrameLatency,
+                cfg.AllowTearing ? "true" : "false",
+                cfg.ForceVsyncOff ? "true" : "false",
+                cfg.ForceMultithreadedDevice ? "true" : "false",
+                cfg.MaxWaitMicroseconds,
+                cfg.LowLatencyPacing ? "true" : "false",
+                cfg.TargetFps);
+        }
+        if (g_real.usingNextProxy && cfg.EnableBridge) {
+            bridge::Logger::Info("NextProxy is configured (%ls); bypassing built-in DX11 bridge while keeping AMD SetRenderState fix active",
+                                 loadedPath.c_str());
+        }
+    });
 }
 
-static bool EnsureRealD3D9Loaded() {
-    InitOnceExecuteOnce(&g_d3d9InitOnce, InitRealD3D9Once, nullptr, nullptr);
-    return g_realD3D9 != nullptr;
-}
-
-// AMD's DXNAVI D3D9 UMD (AMDXN32.DLL) indexes internal lookup tables directly
-// with fixed-enum render state values without bounds checking (notably
-// D3DRS_CULLMODE, D3DRS_FILLMODE, D3DRS_ALPHAFUNC). ENB v0476 passes an
-// out-of-range DWORD to D3DRS_CULLMODE during startup, causing an access
-// violation in AMDXN32.DLL. Drop out-of-range enum values cleanly.
-static __forceinline bool IsOutOfRangeEnumRenderState(D3DRENDERSTATETYPE state, DWORD value) {
-    switch (state) {
-        case D3DRS_FILLMODE:
-        case D3DRS_SHADEMODE:
-        case D3DRS_CULLMODE:
-            return value < 1 || value > 3;
-        case D3DRS_ZFUNC:
-        case D3DRS_ALPHAFUNC:
-        case D3DRS_STENCILFAIL:
-        case D3DRS_STENCILZFAIL:
-        case D3DRS_STENCILPASS:
-        case D3DRS_STENCILFUNC:
-        case D3DRS_CCW_STENCILFAIL:
-        case D3DRS_CCW_STENCILZFAIL:
-        case D3DRS_CCW_STENCILPASS:
-        case D3DRS_CCW_STENCILFUNC:
-            return value < 1 || value > 8;
-        case D3DRS_SRCBLEND:
-        case D3DRS_DESTBLEND:
-        case D3DRS_SRCBLENDALPHA:
-        case D3DRS_DESTBLENDALPHA:
-            return value < 1 || value > 17;
-        case D3DRS_BLENDOP:
-        case D3DRS_BLENDOPALPHA:
-            return value < 1 || value > 5;
-        default:
-            return false;
-    }
-}
-
+// Lightweight pass-through D3D9/Device9 wrappers with AMD DXNAVI SetRenderState fix.
+// Used when EnableBridge=false, NextProxy chaining is active, or D3D9Ex upgrade fails.
 class FixD3D9;
 
 class FixDevice9 final : public IDirect3DDevice9Ex {
 public:
-    FixDevice9(IDirect3DDevice9* real, FixD3D9* parent, bool isEx);
+    FixDevice9(IDirect3DDevice9* real, FixD3D9* parent, bool isEx, bool filterInvalidRenderStates);
     ~FixDevice9();
 
     STDMETHOD(QueryInterface)(REFIID riid, void** ppvObj) override;
@@ -217,7 +253,9 @@ public:
     STDMETHOD(SetClipPlane)(DWORD Index, CONST float* pPlane) override { return m_real->SetClipPlane(Index, pPlane); }
     STDMETHOD(GetClipPlane)(DWORD Index, float* pPlane) override { return m_real->GetClipPlane(Index, pPlane); }
     STDMETHOD(SetRenderState)(D3DRENDERSTATETYPE State, DWORD Value) override {
-        if (IsOutOfRangeEnumRenderState(State, Value)) return D3D_OK;
+        if (m_filterInvalidRenderStates && bridge::IsOutOfRangeEnumRenderState(State, Value)) {
+            return D3D_OK;
+        }
         return m_real->SetRenderState(State, Value);
     }
     STDMETHOD(GetRenderState)(D3DRENDERSTATETYPE State, DWORD* pValue) override { return m_real->GetRenderState(State, pValue); }
@@ -304,13 +342,15 @@ private:
     IDirect3DDevice9* m_real = nullptr;
     IDirect3DDevice9Ex* m_realEx = nullptr;
     FixD3D9* m_parent = nullptr;
+    bool m_filterInvalidRenderStates = true;
 };
 
 class FixD3D9 final : public IDirect3D9Ex {
 public:
-    FixD3D9(IDirect3D9* real, bool isEx) : m_real(real) {
+    FixD3D9(IDirect3D9* real, bool isEx, bool filterInvalidRenderStates)
+        : m_real(real), m_filterInvalidRenderStates(filterInvalidRenderStates) {
         if (isEx) {
-            m_real->QueryInterface(IID_IDirect3D9Ex, reinterpret_cast<void**>(&m_realEx));
+            m_real->QueryInterface(__uuidof(IDirect3D9Ex), reinterpret_cast<void**>(&m_realEx));
         }
     }
     ~FixD3D9() {
@@ -320,15 +360,15 @@ public:
 
     STDMETHOD(QueryInterface)(REFIID riid, void** ppvObj) override {
         if (!ppvObj) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IDirect3D9) {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDirect3D9)) {
             *ppvObj = static_cast<IDirect3D9*>(this);
             AddRef();
             return S_OK;
         }
-        if (riid == IID_IDirect3D9Ex) {
+        if (riid == __uuidof(IDirect3D9Ex)) {
             if (!m_realEx) {
                 IDirect3D9Ex* ex = nullptr;
-                HRESULT hr = m_real->QueryInterface(IID_IDirect3D9Ex, reinterpret_cast<void**>(&ex));
+                HRESULT hr = m_real->QueryInterface(__uuidof(IDirect3D9Ex), reinterpret_cast<void**>(&ex));
                 if (FAILED(hr)) return hr;
                 m_realEx = ex;
             }
@@ -362,7 +402,7 @@ public:
         IDirect3DDevice9* realDev = nullptr;
         HRESULT hr = m_real->CreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters, &realDev);
         if (SUCCEEDED(hr) && realDev && ppReturnedDeviceInterface) {
-            *ppReturnedDeviceInterface = new FixDevice9(realDev, this, false);
+            *ppReturnedDeviceInterface = new FixDevice9(realDev, this, false, m_filterInvalidRenderStates);
         } else if (ppReturnedDeviceInterface) {
             *ppReturnedDeviceInterface = realDev;
         }
@@ -378,7 +418,7 @@ public:
         IDirect3DDevice9Ex* realDevEx = nullptr;
         HRESULT hr = m_realEx->CreateDeviceEx(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters, pFullscreenDisplayMode, &realDevEx);
         if (SUCCEEDED(hr) && realDevEx && ppReturnedDeviceInterface) {
-            *ppReturnedDeviceInterface = new FixDevice9(realDevEx, this, true);
+            *ppReturnedDeviceInterface = new FixDevice9(realDevEx, this, true, m_filterInvalidRenderStates);
         } else if (ppReturnedDeviceInterface) {
             *ppReturnedDeviceInterface = realDevEx;
         }
@@ -390,13 +430,14 @@ private:
     LONG m_refCount = 1;
     IDirect3D9* m_real = nullptr;
     IDirect3D9Ex* m_realEx = nullptr;
+    bool m_filterInvalidRenderStates = true;
 };
 
-FixDevice9::FixDevice9(IDirect3DDevice9* real, FixD3D9* parent, bool isEx)
-    : m_real(real), m_parent(parent) {
+FixDevice9::FixDevice9(IDirect3DDevice9* real, FixD3D9* parent, bool isEx, bool filterInvalidRenderStates)
+    : m_real(real), m_parent(parent), m_filterInvalidRenderStates(filterInvalidRenderStates) {
     if (m_parent) m_parent->AddRef();
     if (isEx) {
-        m_real->QueryInterface(IID_IDirect3DDevice9Ex, reinterpret_cast<void**>(&m_realEx));
+        m_real->QueryInterface(__uuidof(IDirect3DDevice9Ex), reinterpret_cast<void**>(&m_realEx));
     }
 }
 
@@ -408,14 +449,14 @@ FixDevice9::~FixDevice9() {
 
 STDMETHODIMP FixDevice9::QueryInterface(REFIID riid, void** ppvObj) {
     if (!ppvObj) return E_POINTER;
-    if (riid == IID_IUnknown || riid == IID_IDirect3DDevice9) {
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IDirect3DDevice9)) {
         *ppvObj = static_cast<IDirect3DDevice9*>(this);
         AddRef();
         return S_OK;
     }
-    if (riid == IID_IDirect3DDevice9Ex) {
+    if (riid == __uuidof(IDirect3DDevice9Ex)) {
         if (!m_realEx) {
-            HRESULT hr = m_real->QueryInterface(IID_IDirect3DDevice9Ex, reinterpret_cast<void**>(&m_realEx));
+            HRESULT hr = m_real->QueryInterface(__uuidof(IDirect3DDevice9Ex), reinterpret_cast<void**>(&m_realEx));
             if (FAILED(hr)) return hr;
         }
         *ppvObj = static_cast<IDirect3DDevice9Ex*>(this);
@@ -444,71 +485,174 @@ STDMETHODIMP FixDevice9::GetDirect3D(IDirect3D9** ppD3D9) {
 
 extern "C" {
 
-IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
-    if (!EnsureRealD3D9Loaded() || !pfnDirect3DCreate9) return nullptr;
-    IDirect3D9* real = pfnDirect3DCreate9(SDKVersion);
-    return real ? new FixD3D9(real, false) : nullptr;
-}
+IDirect3D9* WINAPI Proxy_Direct3DCreate9(UINT SDKVersion) {
+    EnsureRealD3D9Loaded();
+    const auto& cfg = bridge::GetConfig();
+    const bool useBridge = cfg.EnableBridge && !g_real.usingNextProxy;
 
-HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
-    if (!EnsureRealD3D9Loaded() || !pfnDirect3DCreate9Ex) return E_NOTIMPL;
-    IDirect3D9Ex* realEx = nullptr;
-    HRESULT hr = pfnDirect3DCreate9Ex(SDKVersion, &realEx);
-    if (SUCCEEDED(hr) && realEx && ppD3D) {
-        *ppD3D = new FixD3D9(realEx, true);
-    } else if (ppD3D) {
-        *ppD3D = realEx;
+    if (!useBridge) {
+        static std::once_flag s_bypassLogOnce;
+        std::call_once(s_bypassLogOnce, [&]() {
+            bridge::Logger::Info(
+                "DX11 bridge inactive (EnableBridge=%s, usingNextProxy=%s); using native D3D9 passthrough with AMD SetRenderState fix (%s)",
+                cfg.EnableBridge ? "true" : "false",
+                g_real.usingNextProxy ? "true" : "false",
+                cfg.FilterInvalidRenderStates ? "enabled" : "disabled");
+        });
+        IDirect3D9* real = g_real.Direct3DCreate9 ? g_real.Direct3DCreate9(SDKVersion) : nullptr;
+        return real ? new FixD3D9(real, false, cfg.FilterInvalidRenderStates) : nullptr;
     }
-    return hr;
+
+    bridge::Logger::Info("Intercepted Direct3DCreate9(SDKVersion=%u) -> upgrading to D3D9Ex + DX11 PresentBridge", SDKVersion);
+    if (!g_real.Direct3DCreate9Ex) {
+        if (g_real.Direct3DCreate9) {
+            bridge::Logger::Error("Real Direct3DCreate9Ex not resolved; falling back to Direct3DCreate9 with AMD fix");
+            IDirect3D9* real = g_real.Direct3DCreate9(SDKVersion);
+            return real ? new FixD3D9(real, false, cfg.FilterInvalidRenderStates) : nullptr;
+        }
+        return nullptr;
+    }
+
+    bridge::ComPtr<IDirect3D9Ex> realEx;
+    const HRESULT hr = g_real.Direct3DCreate9Ex(D3D_SDK_VERSION, &realEx);
+    if (FAILED(hr) || !realEx) {
+        HR_LOG(hr, "Direct3DCreate9Ex(entry upgrade)");
+        if (g_real.Direct3DCreate9) {
+            IDirect3D9* real = g_real.Direct3DCreate9(SDKVersion);
+            return real ? new FixD3D9(real, false, cfg.FilterInvalidRenderStates) : nullptr;
+        }
+        return nullptr;
+    }
+
+    return static_cast<IDirect3D9*>(new bridge::WrappedDirect3D9(realEx.Get(), cfg.ExposeD3D9ExToGame));
 }
 
-int WINAPI D3DPERF_BeginEvent(D3DCOLOR col, LPCWSTR wszName) {
-    return (EnsureRealD3D9Loaded() && pfnD3DPERF_BeginEvent) ? pfnD3DPERF_BeginEvent(col, wszName) : 0;
+HRESULT WINAPI Proxy_Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
+    EnsureRealD3D9Loaded();
+    if (!ppD3D) {
+        return E_POINTER;
+    }
+    *ppD3D = nullptr;
+
+    if (!g_real.Direct3DCreate9Ex) {
+        bridge::Logger::Error("Real Direct3DCreate9Ex export not resolved");
+        return E_NOINTERFACE;
+    }
+
+    const auto& cfg = bridge::GetConfig();
+    const bool useBridge = cfg.EnableBridge && !g_real.usingNextProxy;
+
+    if (!useBridge) {
+        static std::once_flag s_bypassExLogOnce;
+        std::call_once(s_bypassExLogOnce, [&]() {
+            bridge::Logger::Info(
+                "DX11 bridge inactive for Direct3DCreate9Ex (EnableBridge=%s, usingNextProxy=%s); using native D3D9Ex passthrough with AMD SetRenderState fix (%s)",
+                cfg.EnableBridge ? "true" : "false",
+                g_real.usingNextProxy ? "true" : "false",
+                cfg.FilterInvalidRenderStates ? "enabled" : "disabled");
+        });
+        IDirect3D9Ex* realEx = nullptr;
+        const HRESULT hr = g_real.Direct3DCreate9Ex(SDKVersion, &realEx);
+        if (SUCCEEDED(hr) && realEx) {
+            *ppD3D = new FixD3D9(realEx, true, cfg.FilterInvalidRenderStates);
+        } else {
+            *ppD3D = realEx;
+        }
+        return hr;
+    }
+
+    bridge::Logger::Info("Intercepted Direct3DCreate9Ex(SDKVersion=%u)", SDKVersion);
+    bridge::ComPtr<IDirect3D9Ex> realEx;
+    const HRESULT hr = g_real.Direct3DCreate9Ex(SDKVersion, &realEx);
+    if (FAILED(hr) || !realEx) {
+        HR_LOG(hr, "Direct3DCreate9Ex");
+        return hr;
+    }
+
+    *ppD3D = new bridge::WrappedDirect3D9(realEx.Get(), true);
+    return S_OK;
 }
 
-int WINAPI D3DPERF_EndEvent(void) {
-    return (EnsureRealD3D9Loaded() && pfnD3DPERF_EndEvent) ? pfnD3DPERF_EndEvent() : 0;
+int WINAPI Proxy_D3DPERF_BeginEvent(D3DCOLOR col, LPCWSTR wszName) {
+    EnsureRealD3D9Loaded();
+    return g_real.D3DPERF_BeginEvent ? g_real.D3DPERF_BeginEvent(col, wszName) : 0;
 }
 
-DWORD WINAPI D3DPERF_GetStatus(void) {
-    return (EnsureRealD3D9Loaded() && pfnD3DPERF_GetStatus) ? pfnD3DPERF_GetStatus() : 0;
+int WINAPI Proxy_D3DPERF_EndEvent(void) {
+    EnsureRealD3D9Loaded();
+    return g_real.D3DPERF_EndEvent ? g_real.D3DPERF_EndEvent() : 0;
 }
 
-BOOL WINAPI D3DPERF_QueryRepeatFrame(void) {
-    return (EnsureRealD3D9Loaded() && pfnD3DPERF_QueryRepeatFrame) ? pfnD3DPERF_QueryRepeatFrame() : FALSE;
+DWORD WINAPI Proxy_D3DPERF_GetStatus(void) {
+    EnsureRealD3D9Loaded();
+    return g_real.D3DPERF_GetStatus ? g_real.D3DPERF_GetStatus() : 0;
 }
 
-void WINAPI D3DPERF_SetMarker(D3DCOLOR col, LPCWSTR wszName) {
-    if (EnsureRealD3D9Loaded() && pfnD3DPERF_SetMarker) pfnD3DPERF_SetMarker(col, wszName);
+BOOL WINAPI Proxy_D3DPERF_QueryRepeatFrame(void) {
+    EnsureRealD3D9Loaded();
+    return g_real.D3DPERF_QueryRepeatFrame ? g_real.D3DPERF_QueryRepeatFrame() : FALSE;
 }
 
-void WINAPI D3DPERF_SetOptions(DWORD dwOptions) {
-    if (EnsureRealD3D9Loaded() && pfnD3DPERF_SetOptions) pfnD3DPERF_SetOptions(dwOptions);
+void WINAPI Proxy_D3DPERF_SetMarker(D3DCOLOR col, LPCWSTR wszName) {
+    EnsureRealD3D9Loaded();
+    if (g_real.D3DPERF_SetMarker) {
+        g_real.D3DPERF_SetMarker(col, wszName);
+    }
 }
 
-void WINAPI D3DPERF_SetRegion(D3DCOLOR col, LPCWSTR wszName) {
-    if (EnsureRealD3D9Loaded() && pfnD3DPERF_SetRegion) pfnD3DPERF_SetRegion(col, wszName);
+void WINAPI Proxy_D3DPERF_SetOptions(DWORD dwOptions) {
+    EnsureRealD3D9Loaded();
+    if (g_real.D3DPERF_SetOptions) {
+        g_real.D3DPERF_SetOptions(dwOptions);
+    }
 }
 
-void WINAPI DebugSetLevel(void) {
-    if (EnsureRealD3D9Loaded() && pfnDebugSetLevel) pfnDebugSetLevel();
+void WINAPI Proxy_D3DPERF_SetRegion(D3DCOLOR col, LPCWSTR wszName) {
+    EnsureRealD3D9Loaded();
+    if (g_real.D3DPERF_SetRegion) {
+        g_real.D3DPERF_SetRegion(col, wszName);
+    }
 }
 
-void WINAPI DebugSetMute(void) {
-    if (EnsureRealD3D9Loaded() && pfnDebugSetMute) pfnDebugSetMute();
+void WINAPI Proxy_DebugSetLevel(void) {
+    EnsureRealD3D9Loaded();
+    if (g_real.DebugSetLevel) {
+        g_real.DebugSetLevel();
+    }
+}
+
+void WINAPI Proxy_DebugSetMute(void) {
+    EnsureRealD3D9Loaded();
+    if (g_real.DebugSetMute) {
+        g_real.DebugSetMute();
+    }
+}
+
+void* WINAPI Proxy_Direct3DShaderValidatorCreate9(void) {
+    EnsureRealD3D9Loaded();
+    return g_real.Direct3DShaderValidatorCreate9 ? g_real.Direct3DShaderValidatorCreate9() : nullptr;
+}
+
+void WINAPI Proxy_PSGPError(void* pProcessVertices, UINT errorId, UINT message) {
+    EnsureRealD3D9Loaded();
+    if (g_real.PSGPError) {
+        g_real.PSGPError(pProcessVertices, errorId, message);
+    }
+}
+
+void WINAPI Proxy_PSGPSampleTexture(void* pProcessVertices, UINT stage, float (*coord)[4], UINT count, float (*result)[4]) {
+    EnsureRealD3D9Loaded();
+    if (g_real.PSGPSampleTexture) {
+        g_real.PSGPSampleTexture(pProcessVertices, stage, coord, count, result);
+    }
 }
 
 } // extern "C"
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
-        g_selfModule = hModule;
+        bridge::SetProxyModule(hModule);
         DisableThreadLibraryCalls(hModule);
-    } else if (ul_reason_for_call == DLL_PROCESS_DETACH && !lpReserved) {
-        if (g_realD3D9) {
-            FreeLibrary(g_realD3D9);
-            g_realD3D9 = nullptr;
-        }
     }
     return TRUE;
 }
